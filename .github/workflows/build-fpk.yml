@@ -1,0 +1,118 @@
+name: Build WorkBuddy fnOS FPK
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if this official version already has a release"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Check the official feed daily at 02:00 UTC.
+    - cron: "0 2 * * *"
+  push:
+    branches: [main, master]
+    paths:
+      - "build.sh"
+      - "scripts/**"
+      - "cmd/**"
+      - "app/**"
+      - "config/**"
+      - "wizard/**"
+      - "tools/binaries/**"
+      - "manifest"
+      - ".github/workflows/build-fpk.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-fpk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout adaptation layer
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils xz-utils coreutils curl ca-certificates
+
+      # fnpack is fetched from the fnOS CDN (sha256-verified); PNG icons are
+      # stored as base64 text because the GitHub contents API is text-only.
+      - name: Restore icons and fetch fnpack
+        run: ./scripts/restore-binaries.sh
+
+      - name: Read official version
+        id: official
+        run: |
+          curl -fsSL --max-time 60 \
+            'https://www.workbuddy.cn/v2/update?platform=workbuddy-linux-x64-deb' \
+            -o update.json
+          V="$(python3 -c 'import json;print(json.load(open("update.json"))["version"])')"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Official version: $V"
+
+      # Avoid rebuilding (and re-uploading ~300 MB) every day when nothing
+      # changed upstream.
+      - name: Skip if already released
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="fpk-${{ steps.official.outputs.version }}"
+          if [ "${{ github.event.inputs.force }}" != "true" ] && \
+             gh release view "$TAG" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists; use workflow_dispatch force=true to rebuild."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build FPK
+        if: steps.gate.outputs.skip != 'true'
+        run: ./build.sh
+
+      - name: Verify artifact
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          ls -lh _build/*.fpk
+          test -s _build/*.fpk
+
+      - name: Upload artifact
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbuddy-fnos-${{ steps.official.outputs.version }}
+          path: _build/*.fpk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish release
+        if: steps.gate.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fpk-${{ steps.official.outputs.version }}
+          name: WorkBuddy fnOS ${{ steps.official.outputs.version }}
+          body: |
+            Automatically rebuilt from the official WorkBuddy Linux deb
+            `WorkBuddy-linux-x64-deb-${{ steps.official.outputs.version }}`.
+
+            The adaptation layer (adapter, UI, lifecycle scripts, install
+            wizard) comes from this repository. Install the `.fpk` manually in
+            fnOS App Center; it is **unsigned** and cannot be submitted to the
+            official app store.
+
+            During installation the wizard asks for an access token (8-64
+            chars). Reuse the existing token from
+            `/vol3/@appdata/workbuddy/etc/token` when upgrading so the desktop
+            entry URL stays unchanged. Always back up
+            `/vol3/@appdata/workbuddy` before upgrading.
+          files: _build/*.fpk
+          fail_on_asset_changes: false

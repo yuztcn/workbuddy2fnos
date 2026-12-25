@@ -1,0 +1,407 @@
+#!/bin/bash
+#
+# WorkBuddy 5.9.3 fnOS lifecycle.
+#
+# The app runs on the Node.js v22 runtime provided by the fnOS App Center
+# (`install_dep_apps = nodejs_v22` in manifest).  Never bundle a second Node
+# runtime here; just locate the dependency across volumes.
+# The Node process runs adapter/server.mjs, which starts the original 5.9.3
+# daemon over stdio JSON-RPC and serves the original renderer over HTTP/WS.
+
+set -u
+
+APP="workbuddy"
+PORT="${TRIM_SERVICE_PORT:-28471}"
+
+: "${TRIM_APPDEST:=/var/apps/${APP}/target}"
+: "${TRIM_PKGVAR:=/var/apps/${APP}/var}"
+# [fnos-fix] normalize to the real path: the agent rule-sync hashes this
+# exact string, so cmd/main-started and app-center-started sessions must match
+# (the sandbox socket name is derived from the real /volX/@appdata path).
+TRIM_PKGVAR="$(readlink -f "$TRIM_PKGVAR" 2>/dev/null || printf %s "$TRIM_PKGVAR")"
+: "${TRIM_PKGHOME:=/var/apps/${APP}/home}"
+: "${TRIM_USERNAME:=${APP}}"
+: "${TRIM_GROUPNAME:=${TRIM_USERNAME}}"
+
+ADAPTER="${TRIM_APPDEST}/adapter/server.mjs"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+LOG_FILE="${TRIM_PKGVAR}/info.log"
+TOKEN_FILE="${TRIM_PKGVAR}/etc/token"
+# Match the adapter/daemon and its bundled helpers by app-relative path:
+# TRIM_APPDEST may be the /var/apps symlink while the running process uses the
+# real /vol* path, and a crashed daemon can leave 5.9.3 helper orphans behind
+# (office engine, sandbox, IM sidecar, wecom CLI, ripgrep/esbuild workers).
+PATTERN="${APP}/((target/)?adapter/(server[.]mjs|daemon-entry[.]cjs)|runtime/.*/(editor_sdk|sandbox-center|sandbox-cli|sandbox-cli-gc|betterleaks|wb-bridge|wecom-cli|agently-cli|im-channels-sidecar|rg|esbuild))"
+
+export TRIM_APPDEST TRIM_PKGVAR TRIM_PKGHOME TRIM_USERNAME TRIM_GROUPNAME
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null || true
+}
+
+find_node() {
+    local d p v
+    # /var/apps is the cross-volume view; fall back to the legacy fixed path,
+    # PATH, and finally a volume glob.  Never hard-code /vol1.
+    for d in /var/apps/nodejs_v22/target/bin/node /var/apps/nodejs_v22/bin/node; do
+        [ -x "$d" ] && { printf '%s' "$d"; return 0; }
+    done
+    [ -x "/vol1/@appcenter/nodejs_v22/bin/node" ] && { printf '%s' "/vol1/@appcenter/nodejs_v22/bin/node"; return 0; }
+    p="$(command -v node 2>/dev/null)" && [ -x "$p" ] && {
+        v="$("$p" -v 2>/dev/null)"
+        case "$v" in v22.*) printf '%s' "$p"; return 0 ;; esac
+    }
+    for d in /vol*/@appcenter/nodejs_v*/bin/node; do
+        [ -x "$d" ] || continue
+        v="$("$d" -v 2>/dev/null)"
+        case "$v" in v22.*) printf '%s' "$d"; return 0 ;; esac
+    done
+    return 1
+}
+
+port_listening() {
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltn 2>/dev/null | grep -q ":${PORT}[[:space:]]" && return 0
+    fi
+    local hex
+    hex="$(printf '%04X' "${PORT}")"
+    # Only LISTEN (state 0A); TIME_WAIT/ESTABLISHED must not count.
+    awk -v p=":${hex}" '$2 ~ (p "$") && $4 == "0A" {found=1} END {exit !found}' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+    return 1
+}
+
+pid_alive() {
+    local pid="$1" state cmd
+    [ -n "$pid" ] || return 1
+    [ -d "/proc/${pid}" ] || return 1
+    state="$(cut -d' ' -f3 "/proc/${pid}/stat" 2>/dev/null)"
+    [ "$state" = "Z" ] && return 1
+    cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)"
+    [ -z "$cmd" ] && return 0
+    # PATTERN is an ERE (shared with pgrep).  A shell `case` glob would treat
+    # ?, |, () and [.] literally and never match the real cmdline.
+    printf '%s\n' "$cmd" | grep -Eq -- "$PATTERN" && return 0
+    return 1
+}
+
+read_pid() {
+    [ -r "${PID_FILE}" ] && head -n 1 "${PID_FILE}" | tr -d '[:space:]'
+}
+
+own_pids() {
+    pgrep -f -- "${PATTERN}" 2>/dev/null || true
+}
+
+# WB-FNOS-TOKENFIX: never overwrite an existing token with the wizard value.
+# The wizard value is only used to (re)create the token file when missing or
+# empty; <data>/etc/token is the single source of truth afterwards and
+# sync_token_artifacts() propagates it to ui/config and app_service.
+ensure_token() {
+    if [ -s "$TOKEN_FILE" ]; then
+        return 0
+    fi
+    local t="${wizard_path:-${wizard_token:-}}"
+    if [ -z "$t" ]; then
+        t="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)"
+    fi
+    mkdir -p "$(dirname "$TOKEN_FILE")"
+    printf '%s' "$t" > "$TOKEN_FILE"
+    chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+}
+
+# WB-FNOS-TOKENFIX: keep the token consistent everywhere it is stored:
+# <data>/etc/token (authoritative), <install>/ui/config desktop entry URL,
+# and the appcenter PostgreSQL app_service url/default_url rows.
+valid_token() {
+    case "$1" in
+        ''|*[!A-Za-z0-9_-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+sync_uiconfig() {
+    local token="$1" f="${TRIM_APPDEST}/ui/config"
+    valid_token "$token" || return 1
+    [ -f "$f" ] || return 0
+    sed -i -E "s#(\"url\"[[:space:]]*:[[:space:]]*\"/app/workbuddy/)[A-Za-z0-9_-]+#\1${token}#" "$f" 2>/dev/null || true
+}
+
+sync_appcenter_db() {
+    local token="$1" sql
+    valid_token "$token" || return 1
+    command -v psql >/dev/null 2>&1 || { log_msg "sync_db: psql not found; ui/config only"; return 0; }
+    sql="UPDATE app_service SET url = regexp_replace(url, '^/app/workbuddy/[A-Za-z0-9_-]+$', '/app/workbuddy/${token}') WHERE service_name = '.main' AND url LIKE '/app/workbuddy/%';"
+    sql="${sql} UPDATE app_service SET default_url = regexp_replace(default_url, '^/app/workbuddy/[A-Za-z0-9_-]+$', '/app/workbuddy/${token}') WHERE service_name = '.main' AND default_url LIKE '/app/workbuddy/%';"
+    if psql -h /var/run/postgresql -U postgres -d appcenter -c "$sql" >> "${LOG_FILE}" 2>&1; then
+        log_msg "sync_db: app_service url/default_url synced"
+    else
+        su - postgres -s /bin/sh -c "psql -d appcenter -c \"${sql}\"" >> "${LOG_FILE}" 2>&1 \
+            && log_msg "sync_db: app_service synced via su postgres" \
+            || log_msg "sync_db: failed (non-fatal; ui/config already synced)"
+    fi
+}
+
+sync_token_artifacts() {
+    local token
+    token="$(cat "$TOKEN_FILE" 2>/dev/null || true)"
+    valid_token "$token" || return 0
+    sync_uiconfig "$token" || true
+    sync_appcenter_db "$token" || true
+}
+
+# WB-FNOS-SANDBOXFIX v5.12.3: the ROOT watchdog (cmd/watchdog) is the single
+# owner of crontab entries (watchdog + keepalive) and cleans stale per-user
+# WB-FNOS-GUARD entries; cmd/main no longer duplicates that logic.
+start_sandbox_guard() {
+    local g="${TRIM_APPDEST}/adapter/sandbox-guard.sh"
+    [ -f "$g" ] || return 0
+    chmod 755 "$g" 2>/dev/null || true
+    # One-shot background: waits for the business UID (login), then reports
+    # center status.  Real self-healing is done by the keepalive loop and the
+    # watchdog cron every 2 minutes via guard cron mode.
+    ( nohup bash "$g" once >> "${LOG_FILE}" 2>&1 & ) 2>/dev/null
+    start_keepalive
+}
+
+# WB-FNOS-SANDBOXFIX v5.12.3 -- ROOT CAUSE, proven live on fnOS:
+#   nothing on fnOS ever spawns sandbox-center.  The CLI derives
+#     /tmp/workbuddy-sandbox-center-<hash(app_home)>.sock
+#   from app_home and connects to it, but the socket is never created, so every
+#   RunExecutable fails with
+#     0xFFFFF826 center 规则快照不可用（--uid 未传或 center 从未可达且无缓存）
+#   The guard cannot repair this: a missing center looks "idle" and restarting
+#   the adapter does not create the socket either.
+# The keepalive owns the center: it starts one as the app user with
+# SANDBOX_CENTER_UID + --app_home (verified live to create exactly the socket
+# the CLI waits for) and re-creates it within ~10s after it dies.
+start_keepalive() {
+    local base k
+    base="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || base=""
+    k=""
+    if [ -n "$base" ] && [ -f "${base}/wb-sandbox-keepalive.sh" ]; then
+        k="${base}/wb-sandbox-keepalive.sh"
+    elif [ -f "/var/apps/${APP}/cmd/wb-sandbox-keepalive.sh" ]; then
+        k="/var/apps/${APP}/cmd/wb-sandbox-keepalive.sh"
+    elif [ -f "${TRIM_APPDEST}/cmd/wb-sandbox-keepalive.sh" ]; then
+        k="${TRIM_APPDEST}/cmd/wb-sandbox-keepalive.sh"
+    fi
+    [ -n "$k" ] || { log_msg "keepalive script not found"; return 0; }
+    chmod 755 "$k" 2>/dev/null || true
+    # Single entry point: --ensure uses the script's own flock/pidfile guard,
+    # so main start, @reboot and the 2-minute cron cannot spawn duplicates.
+    bash "$k" --ensure >> "${LOG_FILE}" 2>&1 < /dev/null
+    log_msg "keepalive ensured: ${k}"
+    return 0
+}
+
+stop_keepalive() {
+    pkill -f 'wb-sandbox-keepalive[.]sh' 2>/dev/null || true
+    return 0
+}
+
+# WB-FNOS-SANDBOXFIX v5.11.9-rebootfix: sandbox-center's single-instance lock
+# lives in /tmp as /tmp/workbuddy-sandbox-center-<hash>.lock (content = holder
+# pid).  On app stop/start or power loss the center dies but the lock FILE can
+# survive; a freshly spawned center then sees a stale lock, assumes an older
+# center holds it, and exits with code 3 -> the daemon's 10 lock-retries all
+# fail -> rule snapshot unavailable -> fail-closed sandbox.  Sweep stale
+# lock/socket files whose holder pid is gone (or unreadable) before starting.
+sweep_stale_tmp() {
+    local f pid alive cmd any_center=0
+    pgrep -u "${TRIM_USERNAME}" -f -- 'sandbox-center .*--app_home' >/dev/null 2>&1 && any_center=1
+    for f in /tmp/workbuddy-sandbox-center-*.lock /tmp/workbuddy-sandbox-center-*.sock; do
+        [ -e "$f" ] || continue
+        case "$f" in *.sock) [ "$any_center" = "1" ] && continue ;; esac
+        pid=""
+        case "$f" in
+            *.lock) pid="$(head -c 64 "$f" 2>/dev/null | tr -dc '0-9' || true)" ;;
+        esac
+        alive=0
+        if [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null && [ -d "/proc/${pid}" ]; then
+            # v5.12: a recycled pid of another process must not keep a dead
+            # center's lock alive forever after a reboot.
+            cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+            case "$cmd" in *sandbox-center*) alive=1 ;; esac
+        fi
+        if [ "$alive" = "0" ]; then
+            rm -f "$f" 2>/dev/null && log_msg "sweep: removed stale $f (holder pid=${pid:-unknown})"
+        fi
+    done
+    return 0
+}
+
+resolve_workspace() {
+    local p
+    if [ -n "${TRIM_DATA_SHARE_PATHS:-}" ]; then
+        local IFS=':'
+        for p in ${TRIM_DATA_SHARE_PATHS}; do
+            case "$p" in */workbuddy/workspace) printf '%s' "$p"; return 0 ;; esac
+        done
+        for p in ${TRIM_DATA_SHARE_PATHS}; do
+            [ -n "$p" ] && { printf '%s' "$p"; return 0; }
+        done
+    fi
+    printf '%s' "${TRIM_PKGVAR}/workspace"
+}
+
+start_process() {
+    if status >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local node ws
+    if ! node="$(find_node)"; then
+        log_msg "Node.js v22 not found"
+        echo "未找到 Node.js v22 运行时。请先在飞牛应用中心安装 Node.js v22（本应用依赖 nodejs_v22）。" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    fi
+    if [ ! -f "$ADAPTER" ]; then
+        log_msg "adapter missing: ${ADAPTER}"
+        echo "应用文件缺失：${ADAPTER}" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    fi
+
+    ws="$(resolve_workspace)"
+    mkdir -p "$ws" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/log" "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/data" 2>/dev/null || true
+    # WB-FNOS-SANDBOXFIX v5.11.9-rebootfix: clear stale /tmp lock+socket from
+    # previous runs BEFORE the daemon spawns sandbox-center (power-loss /
+    # unclean-stop protection).
+    sweep_stale_tmp
+    ensure_token
+    local token
+    token="$(cat "$TOKEN_FILE" 2>/dev/null)"
+    # WB-FNOS-TOKENFIX: propagate the authoritative token to ui/config and
+    # app_service on every start (self-healing, idempotent).
+    sync_token_artifacts
+
+    chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${TRIM_PKGVAR}" "$ws" 2>/dev/null || true
+
+    log_msg "Starting WorkBuddy: node=${node} adapter=${ADAPTER} workspace=${ws} port=${PORT}"
+
+    # WB-FNOS-SANDBOXFIX v5.12.3: break the chicken-and-egg deadlock.
+    # etc/sandbox-uid used to be written only by the guard AFTER a center came
+    # up, but the center needs that uid to come up at all.  On a fresh boot the
+    # file therefore stayed missing, the adapter started without
+    # SANDBOX_CENTER_UID and every sandbox was fail-closed until somebody
+    # created the file by hand.  Derive it from the CLI data dir instead.
+    if [ ! -s "${TRIM_PKGVAR}/etc/sandbox-uid" ]; then
+        local derived
+        derived="$(ls -1dt "${TRIM_PKGVAR}"/.workbuddy/user-*-personal 2>/dev/null | head -n 1 \
+            | sed -n 's#.*/user-\([A-Za-z0-9_-]*\)-personal$#\1#p')"
+        if [ -n "$derived" ]; then
+            mkdir -p "${TRIM_PKGVAR}/etc" 2>/dev/null || true
+            printf '%s' "$derived" > "${TRIM_PKGVAR}/etc/sandbox-uid" 2>/dev/null || true
+            chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${TRIM_PKGVAR}/etc/sandbox-uid" 2>/dev/null || true
+            chmod 600 "${TRIM_PKGVAR}/etc/sandbox-uid" 2>/dev/null || true
+            log_msg "sandbox-uid derived from data dir: ${derived}"
+        fi
+    fi
+
+    # WB-FNOS-SANDBOXFIX: hand the daemon a known center UID when available.
+    local SB_UID_ENV=""
+    if [ -s "${TRIM_PKGVAR}/etc/sandbox-uid" ]; then
+        local sb_uid
+        sb_uid="$(cat "${TRIM_PKGVAR}/etc/sandbox-uid" 2>/dev/null || true)"
+        case "$sb_uid" in
+            ''|*[!A-Za-z0-9_-]*) ;;
+            *) SB_UID_ENV="SANDBOX_CENTER_UID='${sb_uid}' " ;;
+        esac
+    fi
+
+    local CMD
+    CMD="cd '${ws}' && exec env \
+HOME='${TRIM_PKGVAR}/home' \
+WB_APP_DIR='${TRIM_APPDEST}/runtime' \
+WB_RES_DIR='${TRIM_APPDEST}/runtime' \
+WB_DATA_DIR='${TRIM_PKGVAR}' \
+WB_WORKSPACE='${ws}' \
+WB_PORT='${PORT}' \
+WB_TOKEN='${token}' \
+WB_LOCALE='zh-CN' \
+WORKBUDDY_LOCALE='zh-CN' \
+${SB_UID_ENV}PATH='$(dirname "$node"):/usr/local/bin:/usr/bin:/bin' \
+'${node}' '${ADAPTER}'"
+
+    if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
+        bash -c "$CMD" >> "${LOG_FILE}" 2>&1 &
+    else
+        runuser -u "${TRIM_USERNAME}" -- bash -c "$CMD" >> "${LOG_FILE}" 2>&1 &
+    fi
+    echo "$!" > "${PID_FILE}"
+
+    local i=0
+    while [ "$i" -lt 55 ]; do
+        if port_listening; then
+            log_msg "started, port ${PORT} listening"
+            start_sandbox_guard
+            return 0
+        fi
+        pid_alive "$(read_pid)" || { log_msg "process exited before listening"; return 1; }
+        sleep 1
+        i=$((i + 1))
+    done
+    if pid_alive "$(read_pid)"; then
+        log_msg "warning: port ${PORT} not listening yet, process alive"
+        start_sandbox_guard
+        return 0
+    fi
+    log_msg "process exited and port ${PORT} is not listening"
+    return 1
+}
+
+stop_process() {
+    log_msg "Stopping WorkBuddy ..."
+    stop_keepalive
+    local pid
+    pid="$(read_pid)"
+    if [ -n "$pid" ] && pid_alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        local i=0
+        while pid_alive "$pid" && [ "$i" -lt 12 ]; do
+            sleep 1; i=$((i + 1))
+        done
+        pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+
+    # The adapter spawns the daemon; pidfile only tracks the adapter.
+    if own_pids >/dev/null 2>&1; then
+        pkill -TERM -f -- "${PATTERN}" 2>/dev/null || true
+        sleep 1
+        pkill -KILL -f -- "${PATTERN}" 2>/dev/null || true
+    fi
+    # WB-FNOS-SANDBOXFIX v5.11.9-rebootfix: remove the center's /tmp lock and
+    # socket so the next start does not hit a stale lock (lock-conflict).
+    sweep_stale_tmp
+    log_msg "stopped"
+    return 0
+}
+
+status() {
+    local pid
+    pid="$(read_pid)"
+    if [ -n "$pid" ] && pid_alive "$pid"; then
+        return 0
+    fi
+    if [ -n "$pid" ] && [ ! -d "/proc/${pid}" ]; then
+        rm -f "$PID_FILE"
+    fi
+    pid="$(own_pids | head -n 1)"
+    if [ -n "$pid" ] && pid_alive "$pid"; then
+        printf '%s' "$pid" > "$PID_FILE" 2>/dev/null || true
+        return 0
+    fi
+    if port_listening; then
+        return 0
+    fi
+    return 1
+}
+
+case "${1:-}" in
+    start)   start_process ;;
+    stop)    stop_process ;;
+    restart) stop_process; sleep 1; start_process ;;
+    status)  if status; then exit 0; else exit 3; fi ;;
+    *)       exit 1 ;;
+esac

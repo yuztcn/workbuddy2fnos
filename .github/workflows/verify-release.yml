@@ -1,0 +1,106 @@
+name: Verify published FPK
+
+# Verifies an already-published release asset without rebuilding it:
+# structure, wizard/UI wiring, and an offline adapter+daemon startup smoke
+# test using the same Node.js version as fnOS (22.23.5).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify"
+        required: false
+        default: "fpk-5.11.8.45417984"
+  push:
+    paths:
+      - ".github/workflows/verify-release.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js (same as fnOS runtime)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.5"
+
+      - name: Download release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || 'fpk-5.11.8.45417984' }}
+        run: |
+          set -euo pipefail
+          mkdir -p _verify
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.fpk' --dir _verify
+          ls -lh _verify/*.fpk
+          sha256sum _verify/*.fpk
+
+      - name: Structural checks
+        run: |
+          set -euo pipefail
+          FPK="$(ls _verify/*.fpk)"
+          tar tzf "$FPK" > _verify/toplevel.list
+          echo "--- FPK top level ---"
+          cat _verify/toplevel.list
+          for f in manifest app.tgz cmd/main wizard/config wizard/install wizard/uninstall ICON.PNG ICON_256.PNG; do
+            grep -qx "$f" _verify/toplevel.list || { echo "MISSING top-level: $f"; exit 1; }
+          done
+          # wizard/ is what fnOS uses to substitute ${wizard_path} in ui/config.
+          # Without it the desktop entry URL is never generated ("won't open").
+          tar xzOf "$FPK" wizard/config | grep -q 'wizard_path' || { echo "wizard/config has no wizard_path field"; exit 1; }
+          tar xzOf "$FPK" app.tgz > _verify/app.tgz
+          tar tzf _verify/app.tgz > _verify/app.list
+          for f in ui/config adapter/server.mjs adapter/daemon-entry.cjs adapter/shim.js \
+                   runtime/package.json runtime/main/daemon-app-server-entry.js \
+                   runtime/main/sqlite.js runtime/renderer/index.html \
+                   runtime/node_modules/ws/package.json; do
+            grep -qx "$f" _verify/app.list || { echo "MISSING app.tgz: $f"; exit 1; }
+          done
+          tar xzOf _verify/app.tgz ui/config | grep -qF '${wizard_path}' || { echo "ui/config missing wizard token"; exit 1; }
+          echo "All structural checks passed."
+
+      - name: Offline startup smoke test
+        run: |
+          set -uo pipefail
+          cd _verify
+          mkdir -p app data ws
+          tar xzf app.tgz -C app
+          R="$PWD/app/runtime"
+          env \
+            WB_PORT=28472 \
+            WB_APP_DIR="$R" \
+            WB_RES_DIR="$R" \
+            WB_DATA_DIR="$PWD/data" \
+            WB_HOME="$PWD/data" \
+            WB_WORKSPACE="$PWD/ws" \
+            WB_TOKEN=ci_smoke_token_123 \
+            node app/adapter/server.mjs > adapter.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          READY=0
+          for i in $(seq 1 45); do
+            BODY="$(curl -sf --max-time 3 http://127.0.0.1:28472/_wb/health || true)"
+            echo "health[$i]: $BODY"
+            if echo "$BODY" | grep -q '"ready":true'; then READY=1; break; fi
+            sleep 2
+          done
+          echo "--- unauthenticated request ---"
+          UNAUTH="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:28472/)"
+          echo "GET / -> $UNAUTH"
+          echo "--- wizard-token entry request ---"
+          ENTRY="$(curl -s -o index.html -w '%{http_code}' http://127.0.0.1:28472/ci_smoke_token_123/)"
+          echo "GET /<token>/ -> $ENTRY bytes=$(stat -c %s index.html)"
+          grep -q '_wb/shim.js' index.html && echo "index.html injects the web adapter shim" || true
+          echo "--- adapter log (tail) ---"
+          tail -50 adapter.log
+          [ "$READY" = "1" ] || { echo "::error::daemon never reported ready=true"; exit 1; }
+          [ "$UNAUTH" = "401" ] || { echo "::error::unauthenticated request was not rejected"; exit 1; }
+          [ "$ENTRY" = "200" ] || { echo "::error::tokenised desktop entry did not serve the workbench"; exit 1; }
+          grep -q '_wb/shim.js' index.html || { echo "::error::index.html is missing the web adapter shim"; exit 1; }
+          echo "::notice::SMOKE TEST PASSED: adapter listening, daemon ready, 401 without token, 200 workbench with wizard token"

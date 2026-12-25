@@ -1,0 +1,4 @@
+#!/bin/bash
+# Pre-uninstall: the App Center stops the app; data retention is handled by the
+# uninstall wizard/system (TRIM_PKGVAR).
+exit 0

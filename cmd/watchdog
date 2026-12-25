@@ -1,0 +1,169 @@
+#!/bin/bash
+# WorkBuddy fnOS unified watchdog (v5.12.0-fnosfix) - installed into ROOT crontab.
+#
+# Root causes this guards against (all found on a live fnOS 5.11.x install):
+#  A) adapter/server.mjs can die after long tasks; nothing restarts it (cmd/main
+#     only runs at App Center start) -> nginx 502 Bad Gateway.  Detect the REAL
+#     adapter process and restart via cmd/main.  Do NOT trust app.pid: the old
+#     cmd/main status() wrote a sandbox-center pid into it because its PATTERN
+#     matched sandbox-center too.
+#  B) sandbox-center dies instantly as an orphan (ppid=1) or when stdin EOFs.
+#     The guard's long-lived supervisor fixes this; the watchdog runs the guard
+#     as root (runuser works) after every reboot and every 2 minutes.
+#  C) NEW in 5.11.7: the guard script itself gets overwritten by stale copies
+#     (e.g. an old "sandbox-guard.fixed.sh" that still uses runuser unguarded,
+#     or a manual cp).  A stale guard silently breaks the sandbox after reboot.
+#     The watchdog now verifies the installed guard against the authoritative
+#     copy in cmd/ and restores it automatically.  It also re-installs the
+#     system crontab entries if they were wiped by an App Center reinstall,
+#     and removes duplicate per-user crontab entries.
+#  E) v5.12.0-fnosfix: 5.11.9 guard used raw ${TRIM_APPDEST} in ensure_center
+#     under `set -u`; root crontab did not inject it, so guard died with
+#     "TRIM_APPDEST: unbound variable" and never recovered the center.
+#     FIX: watchdog canonicalizes + EXPORTS TRIM_APPDEST/TRIM_PKGVAR/
+#     TRIM_USERNAME before calling guard, and guard uses ${DEST} everywhere.
+#     Also fixed: install_cron() used to check the FILTERED crontab for its
+#     own marker and therefore re-installed the cron every 2 minutes.
+#
+#  D) v5.11.9-rebootfix: "sandbox broken after restart/shutdown".  Two causes:
+#     (1) stale /tmp/workbuddy-sandbox-center-*.lock surviving an app stop/start
+#         or power loss -> freshly spawned center sees the lock, exits code 3,
+#         daemon lock-retries exhaust -> fail-closed sandbox;
+#     (2) the guard used to spawn its own center (plain hash socket) which
+#         could win the single-instance lock and starve the daemon's center
+#         (epoch socket) forever.  The guard no longer spawns centers; it
+#         restarts the adapter instead.  This watchdog additionally sweeps
+#         stale lock/socket files as a last-resort backstop.
+#
+# Invoked by root crontab: @reboot (once) and */2 (self-heal). Idempotent.
+set +e
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+APP="workbuddy"
+BASE="/var/apps/${APP}"                 # stable fnOS symlink view
+# v5.12: honour values inherited from App Center/crontab, and inject them into
+# the guard.  Canonicalize so the guard's socket hash matches the CLI's.
+: "${TRIM_APPDEST:=${BASE}/target}"
+: "${TRIM_PKGVAR:=${BASE}/var}"
+: "${TRIM_USERNAME:=${APP}}"
+DEST="$(readlink -f "${TRIM_APPDEST}" 2>/dev/null || printf '%s' "${TRIM_APPDEST}")"
+DATA_VAR="$(readlink -f "${TRIM_PKGVAR}" 2>/dev/null || printf '%s' "${TRIM_PKGVAR}")"
+export TRIM_APPDEST="${DEST}" TRIM_PKGVAR="${DATA_VAR}" TRIM_USERNAME="${TRIM_USERNAME}"
+MAIN="${BASE}/cmd/main"
+GUARD="${DEST}/adapter/sandbox-guard.sh"
+GUARD_AUTH="${BASE}/cmd/sandbox-guard.sh"   # authoritative copy shipped in fpk
+VAR="${DATA_VAR}"
+LOG="${VAR}/log/wb-watchdog.log"
+
+[ -d "$VAR" ] || exit 0
+mkdir -p "${VAR}/log" 2>/dev/null || true
+log(){ echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null; }
+
+# --- 0) self-heal the crontab itself (App Center reinstall may wipe it) ----
+# v5.12.3-fix6: SINGLE OWNER of the crontab template.  Both the watchdog and
+# the sandbox keepalive entries live here; install/upgrade callbacks just run
+# `watchdog --install-cron`, so there is no second copy to drift out of sync.
+# The crontab is only rewritten when the canonical 4-entry shape is missing,
+# so the 2-minute cycle never churns the file.
+install_cron() {
+    command -v crontab >/dev/null 2>&1 || return 0
+    local tmp orig have_wd have_ka ka
+    ka="${BASE}/cmd/wb-sandbox-keepalive.sh"
+    orig="$(crontab -l 2>/dev/null || true)"
+    have_wd="$(printf '%s\n' "$orig" | grep -c 'WB-FNOS-WATCHDOG' 2>/dev/null || true)"
+    have_ka="$(printf '%s\n' "$orig" | grep -c 'WB-SANDBOX-KEEPALIVE' 2>/dev/null || true)"
+    if [ "${have_wd:-0}" = "2" ] && [ "${have_ka:-0}" = "2" ] \
+       && ! printf '%s\n' "$orig" | grep -qE 'wb-sandbox-center-keepalive|WB-FNOS-GUARD'; then
+        : # canonical shape already present - leave crontab untouched
+    else
+        tmp="$(mktemp /tmp/wb_root_cron.XXXXXX)" || return 0
+        printf '%s\n' "$orig" \
+            | grep -vE 'wb-sandbox-center-keepalive|WB-FNOS-WATCHDOG|WB-FNOS-GUARD|WB-SANDBOX-KEEPALIVE' \
+            > "$tmp" 2>/dev/null || true
+        echo "@reboot sleep 60; /bin/bash ${BASE}/cmd/watchdog >> ${LOG} 2>&1 # WB-FNOS-WATCHDOG" >> "$tmp"
+        echo "*/2 * * * * /bin/bash ${BASE}/cmd/watchdog >> ${LOG} 2>&1 # WB-FNOS-WATCHDOG" >> "$tmp"
+        if [ -f "$ka" ]; then
+            chmod 755 "$ka" 2>/dev/null || true
+            echo "@reboot sleep 25; /bin/bash ${ka} >/dev/null 2>&1 # WB-SANDBOX-KEEPALIVE" >> "$tmp"
+            echo "*/2 * * * * /bin/bash ${ka} --ensure >/dev/null 2>&1 # WB-SANDBOX-KEEPALIVE" >> "$tmp"
+        fi
+        crontab "$tmp" 2>/dev/null && log "root crontab watchdog/keepalive re-installed"
+        rm -f "$tmp"
+    fi
+    # remove duplicate per-user crontab entries (they run as non-root -> runuser fails)
+    if command -v crontab >/dev/null 2>&1; then
+        local utmp
+        utmp="$(mktemp /tmp/wb_user_cron.XXXXXX)" || return 0
+        if crontab -l -u "$APP" 2>/dev/null | grep -qE 'WB-FNOS-WATCHDOG|WB-FNOS-GUARD'; then
+            crontab -l -u "$APP" 2>/dev/null \
+                | grep -vE 'WB-FNOS-WATCHDOG|WB-FNOS-GUARD' > "$utmp" 2>/dev/null || true
+            if [ -s "$utmp" ]; then crontab -u "$APP" "$utmp" 2>/dev/null
+            else crontab -r -u "$APP" 2>/dev/null; fi
+            log "duplicate per-user crontab entries removed"
+        fi
+        rm -f "$utmp"
+    fi
+    rm -f /usr/local/bin/wb-sandbox-center-keepalive.sh 2>/dev/null || true
+}
+install_cron
+
+# Callback entry point: sync crontab only, then exit (no sweep / restart).
+if [ "${1:-}" = "--install-cron" ]; then exit 0; fi
+
+# --- 0b) self-heal the guard script itself (anti-overwrite) ---------------
+if [ -f "$GUARD_AUTH" ]; then
+    if [ ! -f "$GUARD" ] || ! cmp -s "$GUARD_AUTH" "$GUARD" 2>/dev/null; then
+        cp -f "$GUARD_AUTH" "$GUARD" 2>/dev/null && chmod 755 "$GUARD" 2>/dev/null
+        log "guard script was stale/overwritten -> restored from authoritative copy"
+    fi
+    [ -x "$GUARD" ] || chmod 755 "$GUARD" 2>/dev/null || true
+fi
+
+# --- 0c) v5.11.9-rebootfix: sweep stale center lock/socket in /tmp ----------
+# Last-resort backstop: if a stale lock survives (holder pid gone), the next
+# daemon spawn of sandbox-center would exit code 3 and the sandbox would stay
+# fail-closed until manual cleanup.  Remove stale files every cycle.
+_any_center=0
+pgrep -f -- 'sandbox-center .*--app_home' >/dev/null 2>&1 && _any_center=1
+for _f in /tmp/workbuddy-sandbox-center-*.lock /tmp/workbuddy-sandbox-center-*.sock; do
+    [ -e "$_f" ] || continue
+    # A live center owns its socket; deleting it would break an active session.
+    case "$_f" in *.sock) [ "$_any_center" = "1" ] && continue ;; esac
+    _pid=""
+    case "$_f" in
+        *.lock) _pid="$(head -c 64 "$_f" 2>/dev/null | tr -dc '0-9' || true)" ;;
+    esac
+    _alive=0
+    if [ -n "$_pid" ] && [ "$_pid" -gt 0 ] 2>/dev/null && [ -d "/proc/${_pid}" ]; then
+        # v5.12: a recycled pid belonging to ANY other process must not
+        # protect a stale lock forever.  Only a real sandbox-center counts.
+        _cmd="$(tr '\0' ' ' < "/proc/${_pid}/cmdline" 2>/dev/null || true)"
+        case "$_cmd" in *sandbox-center*) _alive=1 ;; esac
+    fi
+    if [ "$_alive" = "0" ]; then
+        rm -f "$_f" 2>/dev/null && log "swept stale $_f (holder pid=${_pid:-unknown})"
+    fi
+done
+
+# --- 1) adapter watchdog: keep server.mjs alive (prevents 502 Bad Gateway) ---
+if ! pgrep -f 'adapter/server[.]mjs' >/dev/null 2>&1; then
+    log "adapter DOWN -> cmd/main restart"
+    if [ -f "$MAIN" ]; then
+        bash "$MAIN" restart >> "$LOG" 2>&1
+        sleep 5
+        if pgrep -f 'adapter/server[.]mjs' >/dev/null 2>&1; then
+            log "adapter UP"
+        else
+            log "adapter START FAILED (will retry next cycle)"
+        fi
+    else
+        log "cmd/main not found: ${MAIN}"
+    fi
+fi
+
+# --- 2) sandbox watchdog: run guard as root so runuser is available -------
+if [ -f "$GUARD" ]; then
+    bash "$GUARD" cron >> "$LOG" 2>&1
+fi
+
+exit 0

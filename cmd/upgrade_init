@@ -1,0 +1,3 @@
+#!/bin/bash
+# Pre-upgrade: the App Center stops the app before replacing files.
+exit 0

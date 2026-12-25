@@ -1,0 +1,16 @@
+# 仓库里的 shell / python / 配置文件统一以 LF 入库：
+# fnOS 侧 cmd/* 与 app/adapter/* 是直接执行的脚本，CRLF 会导致 bad interpreter。
+* text=auto eol=lf
+
+# 还原脚本生成的图标是二进制，不做换行转换
+*.png binary
+*.ico binary
+
+# GitHub 语言识别与 diff 友好设置
+manifest text
+wizard/* text
+cmd/* text
+config/privilege text
+config/resource text
+app/config/* text
+app/ui/config text

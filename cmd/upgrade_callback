@@ -1,0 +1,158 @@
+#!/bin/bash
+# Upgrade post-step (WorkBuddy 5.9.3).
+#
+# The App Center replaces TRIM_APPDEST with the new payload but leaves
+# TRIM_PKGVAR (login state, workspaces, token, .workbuddy) untouched.  fnpack
+# flattens executable bits and cannot create symlinks, so after every upgrade
+# we must re-verify the 5.9.3 payload, restore executable bits and rebuild the
+# app.asar.unpacked layout.
+#
+# Upgrading from 5.6.2.4 is explicitly supported: that release shipped real
+# directories under app.asar.unpacked/.  Those stale directories would shadow
+# the new 5.9.3 modules, so they are replaced by symlinks here.
+set -u
+
+APP="workbuddy"
+: "${TRIM_APPDEST:=/var/apps/${APP}/target}"
+: "${TRIM_PKGVAR:=/var/apps/${APP}/var}"
+: "${TRIM_PKGHOME:=/var/apps/${APP}/home}"
+: "${TRIM_USERNAME:=${APP}}"
+: "${TRIM_GROUPNAME:=${TRIM_USERNAME}}"
+: "${TRIM_TEMP_LOGFILE:=/tmp/${APP}_upgrade.log}"
+
+RUNTIME="${TRIM_APPDEST}/runtime"
+ADAPTER="${TRIM_APPDEST}/adapter/server.mjs"
+
+fail() {
+    echo "应用文件不完整（升级后校验失败）：$1" > "${TRIM_TEMP_LOGFILE}"
+    exit 1
+}
+
+[ -d "$RUNTIME" ] || fail "缺少 runtime 目录"
+
+# --- 5.11.0 payload ---------------------------------------------------------
+# 5.11.0 无 main/stdio-framing.js（已并入 bundle），sandbox 版本目录改为动态检查
+for f in package.json \
+         main/daemon-app-server-entry.js \
+         main/daemon-app-server-main.js \
+         renderer/index.html \
+         cli/bin/codebuddy \
+         node_modules/ws/package.json \
+         resources/im-backend-cmd/im-napi.node \
+         resources/templates; do
+    [ -e "${RUNTIME}/${f}" ] || fail "缺少 runtime/${f}"
+done
+ls "${RUNTIME}"/cli/vendor/sandbox/*/sandbox-center >/dev/null 2>&1 \
+    || fail "缺少 cli/vendor/sandbox/*/sandbox-center"
+for f in adapter/server.mjs adapter/shim.js adapter/daemon-entry.cjs adapter/wss-proxy.cjs; do
+    [ -e "${TRIM_APPDEST}/${f}" ] || fail "缺少 ${f}"
+done
+
+case "$(uname -m 2>/dev/null || printf '%s' "${TRIM_SYS_ARCH:-x86_64}")" in
+    aarch64|arm64|armv8*) DOCDIR="linux-arm64" ;;
+    *)                    DOCDIR="linux-x64" ;;
+esac
+if [ -d "${RUNTIME}/node_modules/@tencent/tencent-docs-ai-engine/bin/${DOCDIR}" ]; then
+    [ -e "${RUNTIME}/node_modules/@tencent/tencent-docs-ai-engine/bin/${DOCDIR}/editor_sdk" ] \
+        || fail "缺少 ${DOCDIR}/editor_sdk 办公文档引擎"
+fi
+
+# 5.9.3 uses Node 22's built-in node:sqlite; better-sqlite3 is NOT required.
+# A leftover 5.6.2.4 better-sqlite3 native module is harmless but must not be
+# picked up as an old ABI, so remove the stale directory if present.
+rm -rf "${RUNTIME}/node_modules/better-sqlite3" 2>/dev/null || true
+
+# --- fnpack flattens permissions; restore what must be executable ----------
+chmod +x "${ADAPTER}" "${TRIM_APPDEST}/adapter/daemon-entry.cjs" 2>/dev/null || true
+find "${RUNTIME}" -type f \( \
+        -name 'codebuddy' -o -name 'cbc-prewarm' -o -name 'codebuddy-lowmem' \
+        -o -name 'rg' -o -name 'sandbox-center' -o -name 'sandbox-cli' \
+        -o -name 'sandbox-cli-gc' -o -name 'betterleaks' -o -name 'wb-bridge' \
+        -o -name 'wecom-cli' -o -name 'agently-cli' -o -name 'editor_sdk' \
+        -o -name 'esbuild' -o -name 'genie-trash' -o -name 'spawn-helper' \
+        -o -name 'codebuddy-toybox-dispatch' \
+        -o -name 'linux-x64' -o -name 'linux-arm64' \) \
+     -exec chmod 755 {} + 2>/dev/null || true
+find "${RUNTIME}/cli" -type f -path '*/prebuilds/*/spawn-helper' -exec chmod 755 {} + 2>/dev/null || true
+find "${RUNTIME}/cli" -type f -path '*/safe-bin/*' -exec chmod 755 {} + 2>/dev/null || true
+
+# --- bundled-assets layout -------------------------------------------------
+# 5.9.3 resolves cli/resources/IM native modules/templates/renderer/preload
+# through <resourcesPath>/app.asar.unpacked.  Rebuild the link set on every
+# upgrade: reinstall may have replaced these with real (5.6.2.4) directories,
+# or left dangling links pointing at removed paths.
+mkdir -p "${RUNTIME}/app.asar.unpacked"
+for d in cli resources node_modules main renderer preload native tencent-docs; do
+    [ -d "${RUNTIME}/${d}" ] || continue
+    link="${RUNTIME}/app.asar.unpacked/${d}"
+    # A real directory from the previous release would shadow the new module
+    # tree; a dangling symlink would resolve to nothing.  Both are replaced.
+    if [ -d "$link" ] && [ ! -L "$link" ]; then
+        rm -rf "$link" 2>/dev/null || true
+    elif [ -L "$link" ] && [ ! -e "$link" ]; then
+        rm -f "$link" 2>/dev/null || true
+    fi
+    { [ -e "$link" ] || [ -L "$link" ]; } || ln -s "../${d}" "$link" 2>/dev/null || true
+done
+
+# --- persistent data (never reset on upgrade) ------------------------------
+mkdir -p "${TRIM_PKGVAR}/data" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/log" \
+         "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/workspace" \
+         "${TRIM_PKGVAR}/.workbuddy" 2>/dev/null || true
+
+TOKEN_FILE="${TRIM_PKGVAR}/etc/token"
+if [ -n "${wizard_path:-${wizard_token:-}}" ]; then
+    TOKEN="${wizard_path:-${wizard_token}}"
+elif [ -s "$TOKEN_FILE" ]; then
+    TOKEN="$(cat "$TOKEN_FILE")"
+else
+    TOKEN="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)"
+fi
+printf '%s' "$TOKEN" > "$TOKEN_FILE"
+chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+
+# WB-FNOS-TOKENFIX: substitute the real token into the desktop entry URL
+# (the payload ui/config ships a placeholder) and into the appcenter
+# app_service url/default_url rows, so every token copy matches.
+valid_token() {
+    case "$1" in ''|*[!A-Za-z0-9_-]*) return 1 ;; *) return 0 ;; esac
+}
+UI_CONFIG="${TRIM_APPDEST}/ui/config"
+if [ -f "$UI_CONFIG" ] && valid_token "$TOKEN"; then
+    sed -i -E "s#(\"url\"[[:space:]]*:[[:space:]]*\"/app/workbuddy/)[A-Za-z0-9_-]+#\1${TOKEN}#" "$UI_CONFIG" 2>/dev/null || true
+fi
+if command -v psql >/dev/null 2>&1 && valid_token "$TOKEN"; then
+    sql="UPDATE app_service SET url = regexp_replace(url, '^/app/workbuddy/[A-Za-z0-9_-]+$', '/app/workbuddy/${TOKEN}') WHERE service_name = '.main' AND url LIKE '/app/workbuddy/%'; UPDATE app_service SET default_url = regexp_replace(default_url, '^/app/workbuddy/[A-Za-z0-9_-]+$', '/app/workbuddy/${TOKEN}') WHERE service_name = '.main' AND default_url LIKE '/app/workbuddy/%';"
+    psql -h /var/run/postgresql -U postgres -d appcenter -c "$sql" >/dev/null 2>&1 \
+        || su - postgres -s /bin/sh -c "psql -d appcenter -c \"${sql}\"" >/dev/null 2>&1 \
+        || echo "提示：app_service 令牌同步失败，桌面入口可能需要在重启应用后生效。" > "${TRIM_TEMP_LOGFILE}"
+fi
+# WB-FNOS-SANDBOXFIX: install the AUTHORITATIVE guard over any stale copy.
+# 5.11.7: the fpk ships cmd/sandbox-guard.sh (installed in <base>/cmd, not
+# under target/); copy it into adapter/ on every upgrade so a leftover
+# "fixed.sh" from a previous manual attempt cannot win.
+GUARD_SRC="/var/apps/${APP}/cmd/sandbox-guard.sh"
+if [ -f "$GUARD_SRC" ]; then
+    cp -f "$GUARD_SRC" "${TRIM_APPDEST}/adapter/sandbox-guard.sh" 2>/dev/null || true
+fi
+chmod 755 "${TRIM_APPDEST}/adapter/sandbox-guard.sh" 2>/dev/null || true
+
+# WB-FNOS-WATCHDOG: the watchdog script is the SINGLE OWNER of the crontab
+# template (watchdog + sandbox keepalive entries) and of stale per-user entry
+# cleanup - see cmd/watchdog install_cron().  No duplicated template here.
+install_root_watchdog() {
+    local wd="/var/apps/${APP}/cmd/watchdog"
+    [ -f "$wd" ] || return 0
+    chmod 755 "$wd" 2>/dev/null || true
+    bash "$wd" --install-cron >/dev/null 2>&1 || true
+}
+install_root_watchdog
+
+chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${TRIM_PKGVAR}" 2>/dev/null || true
+
+if [ ! -x /var/apps/nodejs_v22/target/bin/node ] && [ ! -x /var/apps/nodejs_v22/bin/node ] && ! command -v node >/dev/null 2>&1; then
+    echo "提示：未检测到 Node.js v22。本应用依赖应用中心的 nodejs_v22，请确认已安装并启用。" > "${TRIM_TEMP_LOGFILE}"
+fi
+
+echo "WorkBuddy 已升级（原登录态、工作区与访问令牌已保留）。" > "${TRIM_TEMP_LOGFILE}"
+exit 0

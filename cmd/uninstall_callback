@@ -1,0 +1,31 @@
+#!/bin/bash
+# Post-uninstall: ensure no adapter/daemon process is left holding the port.
+set -u
+# Never target ourselves (or the calling shell): this script's own cmdline
+# contains "/var/apps/workbuddy/", so a naive pgrep -f would kill this very
+# script before it returns -> fnOS treats the hook as crashed (10393).
+self_pid="$$"
+parent_pid="${PPID:-0}"
+for pid in $(pgrep -f "/@appcenter/workbuddy/" 2>/dev/null; pgrep -f "/var/apps/workbuddy/" 2>/dev/null; \
+             pgrep -f "workbuddy/target/adapter/server[.]mjs" 2>/dev/null; \
+             pgrep -f "workbuddy/target/runtime/.*/(editor_sdk|sandbox-center|im-channels-sidecar)" 2>/dev/null); do
+    [ "$pid" = "$self_pid" ] && continue
+    [ "$pid" = "$parent_pid" ] && continue
+    kill -KILL "$pid" 2>/dev/null || true
+done
+rm -f "/var/apps/workbuddy/var/app.pid" 2>/dev/null || true
+
+# WB-FNOS-GUARD: remove every WorkBuddy crontab marker (watchdog, keepalive,
+# legacy guard/keepalive entries) and stop the keepalive loop + sandbox-center.
+if command -v crontab >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
+    (crontab -l 2>/dev/null || true) \
+        | grep -vE 'WB-FNOS-GUARD|WB-FNOS-WATCHDOG|WB-SANDBOX-KEEPALIVE|wb-sandbox-center-keepalive' \
+        | crontab - 2>/dev/null || true
+fi
+pkill -f 'wb-sandbox-keepalive[.]sh' 2>/dev/null || true
+GUARD="/var/apps/workbuddy/target/adapter/sandbox-guard.sh"
+[ -f "$GUARD" ] && bash "$GUARD" stop >/dev/null 2>&1 || true
+pgrep -f -- 'sandbox-center .*--app_home' 2>/dev/null | while read -r pid; do
+    kill -KILL "$pid" 2>/dev/null || true
+done
+exit 0

@@ -1,0 +1,26 @@
+[
+  {
+    "stepTitle": "访问令牌",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "修改访问令牌并保存后，fnOS 会用它重新生成桌面入口 URL，需要重启应用让服务端生效。令牌请使用 8-64 位字母、数字、下划线或中划线。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_path",
+        "label": "访问令牌",
+        "rules": [
+          {
+            "required": true,
+            "message": "访问令牌不能为空"
+          },
+          {
+            "pattern": "^[A-Za-z0-9_-]{8,64}$",
+            "message": "请使用 8-64 位字母、数字、下划线或中划线"
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,30 @@
+# 构建临时目录：官方 deb、解包后的 runtime、组装出的 pkg、最终 .fpk
+_build/
+
+# 本地跑出来的产物
+*.deb
+*.fpk
+*.log
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 二进制资产由 scripts/restore-binaries.sh 还原：
+#   fnpack 从飞牛官方 CDN 下载（按 sha256 校验）
+#   PNG 图标来自 tools/binaries/icons.json 里的 base64
+# GitHub 文件内容接口只接受文本，仓库内保持「全部是文本文件」。
+tools/fnpack
+tools/binaries/fnpack
+ICON.PNG
+ICON_256.PNG
+app/ui/images/*.png
+
+# 本地记忆 / 缓存 / 编辑器与系统噪声
+.workbuddy/
+.cache/
+tmp/
+.DS_Store
+Thumbs.db
+node_modules/
+node_modules.orig/

@@ -1,0 +1,16 @@
+{
+    ".url": {
+        "workbuddy.main": {
+            "title": "WorkBuddy",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "http",
+            "port": "",
+            "url": "/app/workbuddy/__WORKBUDDY_TOKEN__",
+            "allUsers": true,
+            "gatewaySocket": "workbuddy.sock",
+            "gatewayPrefix": "/app/workbuddy",
+            "control": { "accessPerm": "readonly" }
+        }
+    }
+}
