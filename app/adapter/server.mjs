@@ -1097,7 +1097,7 @@ class TransportClient {
     // non-scheme string as a relative path and would wrap it a second time
     // (wb-extension://library/_wb/res/...), breaking icons and guests.
     if (text.indexOf('wb-extension://') >= 0) {
-      // WBFNOS-GATEWAY-EXTURL: over the HTTPS domain entry (lukenas.fnos.net)
+      // WBFNOS-GATEWAY-EXTURL: over the HTTPS domain entry (e.g. <your-nas>.fnos.net)
       // the previous hardcoded `http://<host>/_wb/res/...` was blocked as mixed
       // content AND lost the /app/workbuddy gateway prefix — the extension UI
       // (data import / ima / …) is a Module Federation remote loaded from this
@@ -1365,7 +1365,7 @@ async function mainHandler(req, res) {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   let entryToken = false;
   // WBFNOS-GATEWAY: unified-gateway access (HTTPS domain, e.g.
-  // https://lukenas.fnos.net).  The fnOS desktop opens the app window at
+  // https://<your-nas>.fnos.net).  The fnOS desktop opens the app window at
   // `https://<host>/app/workbuddy/<token>` and the fnOS nginx gateway
   // forwards the request — gatewayPrefix `/app/workbuddy` intact — to this
   // adapter (via the gatewaySocket unix socket, and equivalently over TCP).

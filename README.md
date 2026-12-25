@@ -100,6 +100,8 @@
 2. **SQLite 依赖**：新版移除了 `better-sqlite3` 原生模块，改用 Node 内置 `node:sqlite`（`main/sqlite.js`）。`cmd/install_callback` 已放宽校验，两种布局都能安装。
 3. **安装向导（wizard）**：`fnpack create` 生成的 `wizard/` 是空目录，而 `ui/config` 的 URL 依赖 `wizard_path` 变量。构建时必须从已安装应用复制 `wizard/config`、`install`、`uninstall`，否则桌面入口打不开。
 4. **首屏 seed**：5.11.x 的 `index.html` 会用 `wb-seed://seed/...` 自定义协议注入首屏快照（Electron scheme）。官方对 web 构建有「token 缺失静默降级骨架屏」处理，不阻塞主流程；适配层 `server.mjs` 只注入 `/_wb/shim.js`，无需额外改动。
+5. **内置浏览器显示空白**：桌面版把「内置浏览器」的网页交给 Electron 主进程的 BrowserView 渲染，渲染层只通过 `window.__wbBrowserTabs.invoke(req)` / `layout(req)` 与主进程通信。fnOS 里不存在 Electron BrowserView：早期适配层只回一个空 snapshot（为了避免 `SessionBrowserViewProvider` 读 `snapshot().revision` 把整棵 React 树崩掉），结果是点「打开浏览器」没有反应、面板一片空白。现在 `app/adapter/shim.js` 完整实现这套协议（`snapshot` / `new` / `open` / `import-preview` / `select` / `navigate` / `update-url` / `reload` / `back` / `forward` / `close` / `close-session` / `bind-group` / `adopt`），并按 `layout()` 传来的 bounds 挂一个 fixed 的 `iframe` 承载网页内容，容器尺寸由 MutationObserver 监听 `[data-native-browser-container]` 实测（渲染层未推 bounds 时也能自适应）；没有网址时填「在上方地址栏输入网址开始浏览」占位提示，而不是留纯白。
+   - 注意：目标站点若声明 `X-Frame-Options` 或 CSP `frame-ancestors`，浏览器会拒绝在 iframe 里加载它 —— 这属于对方站点的策略，适配层无法绕过，表现为该站点空白；这类页面请改用「在系统浏览器中打开」。
 
 ## 风险提示
 
