@@ -47,7 +47,10 @@ jobs:
       # fnpack is fetched from the fnOS CDN (sha256-verified); PNG icons are
       # stored as base64 text because the GitHub contents API is text-only.
       - name: Restore icons and fetch fnpack
-        run: ./scripts/restore-binaries.sh
+        # `bash <script>` instead of `./script`: the shebang path only works when
+        # the file carries the exec bit, and a tree written through the
+        # text-only contents API lands as 100644 → exit 126 (Permission denied).
+        run: bash ./scripts/restore-binaries.sh
 
       - name: Read official version
         id: official
@@ -77,7 +80,7 @@ jobs:
 
       - name: Build FPK
         if: steps.gate.outputs.skip != 'true'
-        run: ./build.sh
+        run: bash ./build.sh
 
       - name: Verify artifact
         if: steps.gate.outputs.skip != 'true'
